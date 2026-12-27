@@ -26,20 +26,20 @@ var DEFAULTS = {
   enabled: true, appId: "", appName: "Música", offsetMs: 0,
   detailsTpl: "{title} — {artist}", stateTpl: "{lyric}",
   instrumental: "🎵 ─ ─ ─ ─ ─ ─ 🎵",
-  spotifyLayout: true, showPaused: false, showSong: true, linkTrack: true, listenButton: false,
+  showPaused: false, showSong: true, linkTrack: true, listenButton: false,
   manualText: ""
 };
 Object.keys(DEFAULTS).forEach(function (k) { if (storage[k] === undefined) storage[k] = DEFAULTS[k]; });
 
 var SOCKET_ID = "StatusifyMovil";
 var POLL_MS = 5000, TICK_MS = 250, RATE_CALLS = 5, RATE_WINDOW = 20000, MIN_GAP = 4000, MAX_TEXT = 128;
-var ROWS = 3, CARD_LINE = 34, MAX_DELAY = 800, HORIZON = 30000;
+var BURST = 3;
 
 var running = false, epoch = 0, tickTimer = null;
 var track = null;      // {key, title, artist, album, art, duration, id}
 var clock = null;      // {start, pos, playing}
 var lyrics = null;     // {synced: [{t, w}]} o {synced: []}
-var group = null;      // {key, from, to, text}
+var line = null;       // {age, left} de la linea que se esta mostrando
 var manual = null;     // {start}
 var sends = [], lastSig = "", shown = false;
 var nextPoll = 0, polling = false, token = null, connId = null, tokenWait = 0;
@@ -250,7 +250,7 @@ function fromPresence() {
 
 function setSong(s) {
   if (!s || !s.title) {
-    track = null; clock = null; lyrics = null; group = null;
+    track = null; clock = null; lyrics = null; line = null;
     info.song = "nada sonando"; info.lyric = "—";
     return;
   }
@@ -259,7 +259,7 @@ function setSong(s) {
   info.song = s.title + " — " + s.artist;
   if (!track || track.key !== key) {
     track = { key: key, title: s.title, artist: s.artist, album: s.album, art: s.art, duration: s.duration, id: s.id, since: Date.now() };
-    clock = null; group = null;
+    clock = null; line = null;
     loadLyrics();
   }
   var start = Date.now() - s.pos;
@@ -324,99 +324,37 @@ function render(tpl, lyric) {
   return String(tpl).replace(/\{(title|artist|album|lyric)\}/g, function (m, k) { return v[k]; }).trim();
 }
 
-function groupEnd(L, i, size) {
-  var to = i;
-  while (to + 1 < L.length && to - i + 1 < size && L[to + 1].w && L[to + 1].t - L[to].t < MIN_GAP) to++;
-  return to;
-}
-
-// Simula los proximos 30 s: ¿caben en el limite mostrando "size" lineas por vez?
-function fits(L, i, pos, size) {
-  var now = Date.now();
-  var win = sends.map(function (t) { return pos - (now - t); });
-  var idx = i;
-  while (idx < L.length && L[idx].t < pos + HORIZON) {
-    var due = idx === i ? pos : L[idx].t, end = idx;
-    if (L[idx].w) end = groupEnd(L, idx, size);
-    else if (idx + 1 < L.length && L[idx + 1].t - L[idx].t < MIN_GAP) { idx++; continue; }
-    var at = win.length >= RATE_CALLS ? Math.max(due, win[win.length - RATE_CALLS] + RATE_WINDOW) : due;
-    if (at - due > MAX_DELAY) return false;
-    win.push(at);
-    idx = end + 1;
-  }
-  return true;
-}
-
-// Las lineas de la letra que tocan ahora (normalmente una sola).
+// La linea que va sonando: exactamente una, como en Spotify. Discord la parte sola si es larga.
 function lyricAt(pos) {
+  line = null;
   var L = lyrics && lyrics.synced;
-  if (!L || !L.length) return [];
+  if (!L || !L.length) return "";
   var i = -1;
   while (i + 1 < L.length && L[i + 1].t <= pos) i++;
-  if (i < 0) return L[0].t > 8000 ? [storage.instrumental] : [];
-  if (group && group.key === track.key && i >= group.from && i <= group.to) return group.lines;
-  if (!L[i].w) {
-    var next = i + 1 < L.length ? L[i + 1].t : L[i].t + 10000;
-    if (next - L[i].t < MIN_GAP && group) return group.lines;
-    return [storage.instrumental];
-  }
-  var size = 1;
-  while (size < ROWS && !fits(L, i, pos, size)) size++;
-  var to = groupEnd(L, i, size);
-  group = { key: track.key, from: i, to: to, lines: L.slice(i, to + 1).map(function (x) { return x.w; }) };
-  return group.lines;
+  if (i < 0) return L[0].t > 8000 ? storage.instrumental : "";
+  var next = i + 1 < L.length ? L[i + 1].t : L[i].t + 10000;
+  line = { age: pos - L[i].t, left: next - pos };
+  if (L[i].w) return L[i].w;
+  if (next - L[i].t < MIN_GAP && i > 0 && L[i - 1].w) return L[i - 1].w;
+  return storage.instrumental;
 }
 
-// Una linea larga se parte en dos mitades parejas, como se ve en Spotify.
-function splitLine(text) {
-  if (Array.from(text).length <= CARD_LINE) return [text];
-  var list = text.split(" "), best = null, bestLen = Infinity;
-  for (var k = 1; k < list.length; k++) {
-    var a = list.slice(0, k).join(" "), b = list.slice(k).join(" ");
-    var len = Math.max(a.length, b.length);
-    if (a.length >= 2 && b.length >= 2 && len < bestLen) { best = [a, b]; bestLen = len; }
-  }
-  return best || [text];
-}
-
-function field(text) {
-  var t = cut(text, MAX_TEXT);
-  return t.length < 2 ? t + " ♪" : t;
-}
-
-function buildActivity(lines, playing) {
+function buildActivity(lyric, playing) {
   var label = cut(track.title + " — " + track.artist, MAX_TEXT);
-  var album = track.album.length >= 2 ? track.album : label;
-  var picture = assetFor(track.art);
-  var details, state, third = album;
-  if (storage.spotifyLayout) {
-    var parts = lines.length === 1 ? splitLine(lines[0]) : lines;
-    if (!playing) { details = field(track.title); state = "⏸ En pausa"; }
-    else if (!parts.length) { details = field(track.title); state = field(track.artist); }
-    else {
-      details = field(parts[0]);
-      state = field(parts.length > 1 ? parts[1] : label);
-      if (parts.length === 2) third = label;
-      if (parts.length > 2) {
-        if (picture) third = parts.slice(2).join(" ");
-        else state = field(parts.slice(1).join(" / "));
-      }
-    }
-  } else {
-    var lyric = lines.join(", ");
-    details = cut(render(storage.detailsTpl, lyric), MAX_TEXT);
-    if (details.length < 2) details = label;
-    state = cut(render(storage.stateTpl, lyric), MAX_TEXT);
-    if ((!lyric && storage.stateTpl === "{lyric}") || state.length < 2) state = "— ";
-    if (!playing) state = "⏸ En pausa";
-  }
+  var details = cut(render(storage.detailsTpl, lyric), MAX_TEXT);
+  if (details.length < 2) details = label;
+  var state = cut(render(storage.stateTpl, lyric), MAX_TEXT);
+  if (!lyric && storage.stateTpl === "{lyric}") state = "— ";
+  if (state.length < 2) state = lyric ? state + " ♪" : "— ";
+  if (!playing) state = "⏸ En pausa";
   var act = {
     name: storage.appName || "Música", type: 2, flags: 1,
     details: details, state: state,
     status_display_type: storage.showSong ? 2 : 0
   };
   if (storage.appId) act.application_id = storage.appId;
-  if (picture) act.assets = { large_image: picture, large_text: field(third) };
+  var picture = assetFor(track.art);
+  if (picture) act.assets = { large_image: picture, large_text: cut(track.album.length >= 2 ? track.album : label, MAX_TEXT) };
   var url = track.id ? "https://open.spotify.com/track/" + track.id : "";
   if (url && storage.linkTrack) act.details_url = url;
   if (url && storage.listenButton && storage.appId) {
@@ -436,6 +374,11 @@ function publish(act) {
   var now = Date.now();
   sends = sends.filter(function (t) { return now - t < RATE_WINDOW; });
   if (sends.length >= RATE_CALLS) return; // se reintenta en el siguiente tick
+  if (sends.length >= BURST) {
+    if (now - sends[sends.length - 1] < RATE_WINDOW / RATE_CALLS) return;
+    // Mejor esperar a la siguiente que mostrar tarde una que ya se acaba.
+    if (line && line.age > 1000 && line.left < 1500) return;
+  }
   sends.push(now);
   dispatch(act);
   lastSig = sig; shown = true;
@@ -472,12 +415,12 @@ function startManual() {
   manual = { start: Date.now() };
   track = { key: "manual|" + artist + "|" + title, title: title, artist: artist, album: "", art: "", duration: 0, id: "" };
   clock = { start: manual.start, pos: 0, playing: true };
-  group = null; info.error = ""; info.source = "Manual"; info.song = title + " — " + artist;
+  line = null; info.error = ""; info.source = "Manual"; info.song = title + " — " + artist;
   loadLyrics();
 }
 
 function stopManual() {
-  manual = null; track = null; clock = null; lyrics = null; group = null; nextPoll = 0;
+  manual = null; track = null; clock = null; lyrics = null; line = null; nextPoll = 0;
   info.song = "—"; info.lyric = "—";
   clear();
 }
@@ -505,6 +448,7 @@ function Settings() {
   var row = function (label, sub, onPress) { return h(FormRow, { label: label, subLabel: sub, onPress: onPress }); };
   return h(ReactNative.ScrollView, { style: { paddingBottom: 40 } },
     h(FormSection, { title: "Qué está pasando" },
+      row("Versión", "3: una línea como en Spotify"),
       row("Canción", info.song),
       row("Letra", info.lyric),
       row("Fuente", info.source),
@@ -515,13 +459,12 @@ function Settings() {
         { keyboardType: "numeric", onChange: function (v) { storage.appId = String(v).replace(/\D/g, ""); artCache = {}; } }),
       input("Nombre que aparece en «Escuchando…»", "appName", "Música")),
     h(FormSection, { title: "Letra" },
-      sw("Diseño tipo Spotify (una línea por renglón)", "spotifyLayout"),
       row("Retrasar 0,25 s (la letra va adelantada)", "Ajuste actual: " + storage.offsetMs + " ms",
-        function () { storage.offsetMs = Math.min(5000, Number(storage.offsetMs) + 250); group = null; }),
+        function () { storage.offsetMs = Math.min(5000, Number(storage.offsetMs) + 250); line = null; }),
       row("Adelantar 0,25 s (la letra va atrasada)", "Ajuste actual: " + storage.offsetMs + " ms",
-        function () { storage.offsetMs = Math.max(-5000, Number(storage.offsetMs) - 250); group = null; }),
-      input("Línea 1 (solo con el diseño apagado)", "detailsTpl", "{title} — {artist}"),
-      input("Línea 2 (solo con el diseño apagado)", "stateTpl", "{lyric}"),
+        function () { storage.offsetMs = Math.max(-5000, Number(storage.offsetMs) - 250); line = null; }),
+      input("Línea 1", "detailsTpl", "{title} — {artist}"),
+      input("Línea 2", "stateTpl", "{lyric}"),
       input("Texto en partes instrumentales", "instrumental", "🎵")),
     h(FormSection, { title: "Opciones" },
       sw("Mostrar «En pausa»", "showPaused"),
@@ -550,7 +493,7 @@ function onUnload() {
   if (tickTimer) clearInterval(tickTimer);
   tickTimer = null;
   try { clear(); } catch (e) { fail("Salir", e); }
-  manual = null; track = null; clock = null; lyrics = null; group = null;
+  manual = null; track = null; clock = null; lyrics = null; line = null;
   token = null; connId = null; sends = []; lyricCache = {}; artCache = {};
 }
 var g={onLoad:typeof onLoad==="function"?onLoad:undefined,onUnload:typeof onUnload==="function"?onUnload:undefined,settings:typeof Settings==="function"?Settings:undefined};
