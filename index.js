@@ -26,13 +26,14 @@ var DEFAULTS = {
   enabled: true, appId: "", appName: "Música", offsetMs: 0,
   detailsTpl: "{title} — {artist}", stateTpl: "{lyric}",
   instrumental: "🎵 ─ ─ ─ ─ ─ ─ 🎵",
-  showPaused: false, showSong: true, linkTrack: true, listenButton: false,
+  spotifyLayout: true, showPaused: false, showSong: true, linkTrack: true, listenButton: false,
   manualText: ""
 };
 Object.keys(DEFAULTS).forEach(function (k) { if (storage[k] === undefined) storage[k] = DEFAULTS[k]; });
 
 var SOCKET_ID = "StatusifyMovil";
-var POLL_MS = 5000, TICK_MS = 500, RATE_CALLS = 5, RATE_WINDOW = 20000, MIN_GAP = 4000, MAX_TEXT = 128;
+var POLL_MS = 5000, TICK_MS = 250, RATE_CALLS = 5, RATE_WINDOW = 20000, MIN_GAP = 4000, MAX_TEXT = 128;
+var ROWS = 3, CARD_LINE = 34, MAX_DELAY = 800, HORIZON = 30000;
 
 var running = false, epoch = 0, tickTimer = null;
 var track = null;      // {key, title, artist, album, art, duration, id}
@@ -112,7 +113,12 @@ function pickLrclib(results, durationMs) {
 }
 
 function searchLrclib(artist, title) {
-  var q = "track_name=" + encodeURIComponent(title) + "&artist_name=" + encodeURIComponent(artist);
+  return askLrclib("track_name=" + encodeURIComponent(title) + "&artist_name=" + encodeURIComponent(artist));
+}
+
+function searchFree(text) { return askLrclib("q=" + encodeURIComponent(text)); }
+
+function askLrclib(q) {
   return fetch("https://lrclib.net/api/search?" + q, {
     headers: { "Lrclib-Client": "Statusify-Movil (https://github.com/KurepaBoss/Statusify)" }
   }).then(function (r) {
@@ -122,17 +128,22 @@ function searchLrclib(artist, title) {
 }
 
 function findLyrics(t) {
-  var named = cleanTitle(t.title);
+  var named = cleanTitle(t.title), lead = firstArtist(t.artist), bare = bareTitle(t.title);
+  function mine(res) {
+    var same = (Array.isArray(res) ? res : []).filter(function (r) { return sameArtists(r.artistName, t.artist); });
+    return pickLrclib(same, t.duration);
+  }
+  function good(x) { return x && x.synced.length; }
   return searchLrclib(t.artist, named).then(function (res) {
     var first = pickLrclib(res, t.duration);
-    if (first && first.synced.length) return first;
-    var lead = firstArtist(t.artist), bare = bareTitle(t.title);
-    if (!lead || (lead === t.artist.trim() && bare === named)) return first;
+    if (good(first) || !lead) return first;
     return searchLrclib(lead, bare).then(function (res2) {
-      var same = (Array.isArray(res2) ? res2 : []).filter(function (r) { return sameArtists(r.artistName, t.artist); });
-      var second = pickLrclib(same, t.duration);
-      if (second && second.synced.length) return second;
-      return first || second;
+      var second = mine(res2);
+      if (good(second)) return second;
+      return searchFree(bare + " " + lead).then(function (res3) {
+        var third = mine(res3);
+        return good(third) ? third : first || second || third;
+      });
     });
   });
 }
@@ -247,7 +258,7 @@ function setSong(s) {
   info.source = s.source;
   info.song = s.title + " — " + s.artist;
   if (!track || track.key !== key) {
-    track = { key: key, title: s.title, artist: s.artist, album: s.album, art: s.art, duration: s.duration, id: s.id };
+    track = { key: key, title: s.title, artist: s.artist, album: s.album, art: s.art, duration: s.duration, id: s.id, since: Date.now() };
     clock = null; group = null;
     loadLyrics();
   }
@@ -313,46 +324,99 @@ function render(tpl, lyric) {
   return String(tpl).replace(/\{(title|artist|album|lyric)\}/g, function (m, k) { return v[k]; }).trim();
 }
 
-// La linea actual, juntando las que vienen muy seguidas (limite de Discord).
-function lyricAt(pos) {
-  var L = lyrics && lyrics.synced;
-  if (!L || !L.length) return "";
-  var i = -1;
-  while (i + 1 < L.length && L[i + 1].t <= pos) i++;
-  if (i < 0) return L[0].t > 8000 ? storage.instrumental : "";
-  if (group && group.key === track.key && i >= group.from && i <= group.to) return group.text;
-  if (!L[i].w) {
-    var next = i + 1 < L.length ? L[i + 1].t : L[i].t + 10000;
-    if (next - L[i].t < MIN_GAP && group) return group.text;
-    return storage.instrumental;
-  }
-  var text = L[i].w, to = i;
-  for (var j = i + 1; j < L.length && L[j].t - L[i].t < MIN_GAP; j++) {
-    if (!L[j].w) break;
-    var joined = text + (/[.!?;,]$/.test(text) ? " " : ", ") + L[j].w;
-    if (Array.from(joined).length > MAX_TEXT) break;
-    text = joined; to = j;
-  }
-  group = { key: track.key, from: i, to: to, text: text };
-  return text;
+function groupEnd(L, i, size) {
+  var to = i;
+  while (to + 1 < L.length && to - i + 1 < size && L[to + 1].w && L[to + 1].t - L[to].t < MIN_GAP) to++;
+  return to;
 }
 
-function buildActivity(lyric, playing) {
+// Simula los proximos 30 s: ¿caben en el limite mostrando "size" lineas por vez?
+function fits(L, i, pos, size) {
+  var now = Date.now();
+  var win = sends.map(function (t) { return pos - (now - t); });
+  var idx = i;
+  while (idx < L.length && L[idx].t < pos + HORIZON) {
+    var due = idx === i ? pos : L[idx].t, end = idx;
+    if (L[idx].w) end = groupEnd(L, idx, size);
+    else if (idx + 1 < L.length && L[idx + 1].t - L[idx].t < MIN_GAP) { idx++; continue; }
+    var at = win.length >= RATE_CALLS ? Math.max(due, win[win.length - RATE_CALLS] + RATE_WINDOW) : due;
+    if (at - due > MAX_DELAY) return false;
+    win.push(at);
+    idx = end + 1;
+  }
+  return true;
+}
+
+// Las lineas de la letra que tocan ahora (normalmente una sola).
+function lyricAt(pos) {
+  var L = lyrics && lyrics.synced;
+  if (!L || !L.length) return [];
+  var i = -1;
+  while (i + 1 < L.length && L[i + 1].t <= pos) i++;
+  if (i < 0) return L[0].t > 8000 ? [storage.instrumental] : [];
+  if (group && group.key === track.key && i >= group.from && i <= group.to) return group.lines;
+  if (!L[i].w) {
+    var next = i + 1 < L.length ? L[i + 1].t : L[i].t + 10000;
+    if (next - L[i].t < MIN_GAP && group) return group.lines;
+    return [storage.instrumental];
+  }
+  var size = 1;
+  while (size < ROWS && !fits(L, i, pos, size)) size++;
+  var to = groupEnd(L, i, size);
+  group = { key: track.key, from: i, to: to, lines: L.slice(i, to + 1).map(function (x) { return x.w; }) };
+  return group.lines;
+}
+
+// Una linea larga se parte en dos mitades parejas, como se ve en Spotify.
+function splitLine(text) {
+  if (Array.from(text).length <= CARD_LINE) return [text];
+  var list = text.split(" "), best = null, bestLen = Infinity;
+  for (var k = 1; k < list.length; k++) {
+    var a = list.slice(0, k).join(" "), b = list.slice(k).join(" ");
+    var len = Math.max(a.length, b.length);
+    if (a.length >= 2 && b.length >= 2 && len < bestLen) { best = [a, b]; bestLen = len; }
+  }
+  return best || [text];
+}
+
+function field(text) {
+  var t = cut(text, MAX_TEXT);
+  return t.length < 2 ? t + " ♪" : t;
+}
+
+function buildActivity(lines, playing) {
   var label = cut(track.title + " — " + track.artist, MAX_TEXT);
-  var details = cut(render(storage.detailsTpl, lyric), MAX_TEXT);
-  if (details.length < 2) details = label;
-  var state = cut(render(storage.stateTpl, lyric), MAX_TEXT);
-  if (!lyric && storage.stateTpl === "{lyric}") state = "— ";
-  if (state.length < 2) state = "— ";
-  if (!playing) state = "⏸ En pausa";
+  var album = track.album.length >= 2 ? track.album : label;
+  var picture = assetFor(track.art);
+  var details, state, third = album;
+  if (storage.spotifyLayout) {
+    var parts = lines.length === 1 ? splitLine(lines[0]) : lines;
+    if (!playing) { details = field(track.title); state = "⏸ En pausa"; }
+    else if (!parts.length) { details = field(track.title); state = field(track.artist); }
+    else {
+      details = field(parts[0]);
+      state = field(parts.length > 1 ? parts[1] : label);
+      if (parts.length === 2) third = label;
+      if (parts.length > 2) {
+        if (picture) third = parts.slice(2).join(" ");
+        else state = field(parts.slice(1).join(" / "));
+      }
+    }
+  } else {
+    var lyric = lines.join(", ");
+    details = cut(render(storage.detailsTpl, lyric), MAX_TEXT);
+    if (details.length < 2) details = label;
+    state = cut(render(storage.stateTpl, lyric), MAX_TEXT);
+    if ((!lyric && storage.stateTpl === "{lyric}") || state.length < 2) state = "— ";
+    if (!playing) state = "⏸ En pausa";
+  }
   var act = {
     name: storage.appName || "Música", type: 2, flags: 1,
     details: details, state: state,
     status_display_type: storage.showSong ? 2 : 0
   };
   if (storage.appId) act.application_id = storage.appId;
-  var picture = assetFor(track.art);
-  if (picture) act.assets = { large_image: picture, large_text: cut(track.album.length >= 2 ? track.album : label, MAX_TEXT) };
+  if (picture) act.assets = { large_image: picture, large_text: field(third) };
   var url = track.id ? "https://open.spotify.com/track/" + track.id : "";
   if (url && storage.linkTrack) act.details_url = url;
   if (url && storage.listenButton && storage.appId) {
@@ -386,6 +450,8 @@ function update() {
     if (L && L.length && pos > L[L.length - 1].t + 15000) { stopManual(); return; }
   }
   if (!clock.playing && !storage.showPaused) { clear(); return; }
+  // Espera un momento la portada para no gastar dos actualizaciones al cambiar de cancion.
+  if (track.art && storage.appId && assetFor(track.art) === null && Date.now() - track.since < 1500) return;
   publish(buildActivity(lyricAt(pos), clock.playing));
 }
 
@@ -449,12 +515,13 @@ function Settings() {
         { keyboardType: "numeric", onChange: function (v) { storage.appId = String(v).replace(/\D/g, ""); artCache = {}; } }),
       input("Nombre que aparece en «Escuchando…»", "appName", "Música")),
     h(FormSection, { title: "Letra" },
+      sw("Diseño tipo Spotify (una línea por renglón)", "spotifyLayout"),
       row("Retrasar 0,25 s (la letra va adelantada)", "Ajuste actual: " + storage.offsetMs + " ms",
         function () { storage.offsetMs = Math.min(5000, Number(storage.offsetMs) + 250); group = null; }),
       row("Adelantar 0,25 s (la letra va atrasada)", "Ajuste actual: " + storage.offsetMs + " ms",
         function () { storage.offsetMs = Math.max(-5000, Number(storage.offsetMs) - 250); group = null; }),
-      input("Línea 1", "detailsTpl", "{title} — {artist}"),
-      input("Línea 2", "stateTpl", "{lyric}"),
+      input("Línea 1 (solo con el diseño apagado)", "detailsTpl", "{title} — {artist}"),
+      input("Línea 2 (solo con el diseño apagado)", "stateTpl", "{lyric}"),
       input("Texto en partes instrumentales", "instrumental", "🎵")),
     h(FormSection, { title: "Opciones" },
       sw("Mostrar «En pausa»", "showPaused"),
