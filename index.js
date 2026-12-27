@@ -42,7 +42,6 @@ var lyrics = null;     // {synced: [{t, w}]} o {synced: []}
 var line = null;       // {age, left} de la linea que se esta cantando
 var next_ = null;      // {from, to, second} lo que se quiere mostrar
 var onScreen = null;   // {key, from, to, second} lo que ya esta en Discord
-var changes = 0;       // cambios de letra en esta cancion
 var manual = null;     // {start}
 var sends = [], lastSig = "", shown = false;
 var nextPoll = 0, polling = false, token = null, connId = null, tokenWait = 0;
@@ -262,7 +261,7 @@ function setSong(s) {
   info.song = s.title + " — " + s.artist;
   if (!track || track.key !== key) {
     track = { key: key, title: s.title, artist: s.artist, album: s.album, art: s.art, duration: s.duration, id: s.id, since: Date.now() };
-    clock = null; line = null; next_ = null; onScreen = null; changes = 0;
+    clock = null; line = null; next_ = null; onScreen = null;
     loadLyrics();
   }
   var start = Date.now() - s.pos;
@@ -327,7 +326,7 @@ function render(tpl, lyric) {
   return String(tpl).replace(/\{(title|artist|album|lyric)\}/g, function (m, k) { return v[k]; }).trim();
 }
 
-// Ciclo de 5 cambios: el 1, 2 y 3 muestran una linea (como Spotify); el 4 y 5 muestran dos.
+// Cada cambio muestra dos lineas: la que suena y la siguiente (si viene pronto).
 function lyricAt(pos) {
   line = null; next_ = null;
   var L = lyrics && lyrics.synced;
@@ -343,7 +342,7 @@ function lyricAt(pos) {
   }
   if (!L[i].w) return after - L[i].t < MIN_GAP && i > 0 && L[i - 1].w ? L[i - 1].w : storage.instrumental;
   var n = L[i + 1];
-  var pair = changes % RATE_CALLS >= 3 && n && n.w && n.t - L[i].t < PAIR_GAP && L[i].w.length + n.w.length < MAX_TEXT;
+  var pair = n && n.w && n.t - L[i].t < PAIR_GAP && L[i].w.length + n.w.length < MAX_TEXT;
   next_ = { key: track.key, from: i, to: pair ? i + 1 : i, second: pair ? n.w : "" };
   return L[i].w;
 }
@@ -395,7 +394,6 @@ function publish(act) {
   sends.push(now);
   dispatch(act);
   lastSig = sig; shown = true;
-  if (next_ && (!onScreen || onScreen.key !== next_.key || onScreen.from !== next_.from)) changes++;
   onScreen = next_;
 }
 
@@ -431,7 +429,7 @@ function startManual() {
   track = { key: "manual|" + artist + "|" + title, title: title, artist: artist, album: "", art: "", duration: 0, id: "" };
   clock = { start: manual.start, pos: 0, playing: true };
   line = null; info.error = ""; info.source = "Manual"; info.song = title + " — " + artist;
-  onScreen = null; changes = 0;
+  onScreen = null;
   loadLyrics();
 }
 
@@ -464,7 +462,7 @@ function Settings() {
   var row = function (label, sub, onPress) { return h(FormRow, { label: label, subLabel: sub, onPress: onPress }); };
   return h(ReactNative.ScrollView, { style: { paddingBottom: 40 } },
     h(FormSection, { title: "Qué está pasando" },
-      row("Versión", "5: el álbum ya no se reemplaza"),
+      row("Versión", "6: dos líneas en cada cambio"),
       row("Canción", info.song),
       row("Letra", info.lyric),
       row("Fuente", info.source),
